@@ -45,6 +45,7 @@ final class DictationSession: ObservableObject {
     private let speechEngine: SpeechRecognitionEngine
     private let textInserter: TextInserting
     private let settings: AppSettings
+    private let transcriptionLog: TranscriptionLogging?
 
     private var recordingURL: URL?
     private var activeTask: Task<Void, Never>?
@@ -58,12 +59,14 @@ final class DictationSession: ObservableObject {
         speechEngine: SpeechRecognitionEngine,
         textInserter: TextInserting,
         settings: AppSettings,
+        transcriptionLog: TranscriptionLogging? = nil,
         skipWarmup: Bool = false
     ) {
         self.audioRecorder = audioRecorder
         self.speechEngine = speechEngine
         self.textInserter = textInserter
         self.settings = settings
+        self.transcriptionLog = transcriptionLog
         if skipWarmup {
             modelState = .ready
         }
@@ -211,6 +214,12 @@ final class DictationSession: ObservableObject {
                 languageFilterCode: settings.languageFilterCode
             )
             log.info("Transcription result: \"\(transcription)\"")
+            // Before the cancellation check: whatever was recognized is kept, even if never inserted.
+            transcriptionLog?.append(
+                transcription,
+                locale: settings.locale,
+                languageFilterCode: settings.languageFilterCode
+            )
 
             if Task.isCancelled { transition(to: .idle); return }
 

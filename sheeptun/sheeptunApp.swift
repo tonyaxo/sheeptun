@@ -49,7 +49,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             audioRecorder: recorder,
             speechEngine: FluidAudioParakeetEngine(),
             textInserter: ClipboardTextInserter(),
-            settings: s
+            settings: s,
+            transcriptionLog: TranscriptionLog()
         )
         settings = s
         permissionsManager = pm

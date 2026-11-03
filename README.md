@@ -81,8 +81,9 @@ DictationSession     — Pipeline orchestrator (@MainActor)
   ├── AudioRecorder          — a fresh AVAudioEngine per dictation → temp CAF file
   ├── SpeechRecognitionEngine (protocol)
   │     └── AppleSpeechEngine  — SpeechAnalyzer + SpeechTranscriber (on-device, ru-RU)
-  └── TextInserter (protocol)
-        └── ClipboardTextInserter — save clipboard → Cmd+V → restore
+  ├── TextInserter (protocol)
+  │     └── ClipboardTextInserter — save clipboard → Cmd+V → restore
+  └── TranscriptionLog       — append-only JSON Lines history of every dictation
 
 HotkeyManager        — CGEventTap, Right Option key push-to-talk
 PermissionsManager   — Microphone, Accessibility, SpeechRecognition
@@ -171,6 +172,45 @@ To plug in FluidAudio + Parakeet TDT v3:
 1. Add the FluidAudio Swift package to the project.
 2. Create `FluidAudioParakeetEngine.swift` conforming to `SpeechRecognitionEngine`.
 3. In `AppDelegate.init()`, replace `AppleSpeechEngine()` with your new engine.
+
+### Fixing misrecognized terms: a possible approach
+
+Not implemented. Parakeet spells English product names spoken in Russian speech in Cyrillic, by
+sound: "чат джипти, Ояма Макоэс" instead of "ChatGPT, Ollama, macOS". Rewriting the whole
+transcript with an LLM was tried and rejected: models under 4B answer the dictated text or change
+its meaning, and Apple's on-device model rejects Russian (`unsupportedLanguageOrLocale`). What fits
+is replacing words, never rewriting sentences:
+
+1. **A term list** in FluidAudio's simple vocabulary format — the canonical spelling, then the forms
+   the recognizer produces:
+   ```
+   Ollama: оллама, ояма
+   macOS: макос, макоэс
+   ```
+2. **Plain text replacement** of those forms as whole words, between `transcribe` and `insert` in
+   `DictationSession.processRecording()`, allowing for Russian case endings ("ояму", "в олламе").
+3. **Optionally, FluidAudio's acoustic vocabulary boosting** (`VocabularyBoostingSession`, see
+   `Documentation/ASR/CustomVocabulary.md` in FluidAudio), which replaces a word only when the audio
+   supports the term. It needs the extra `parakeet-ctc-110m` model (~100 MB), and that model is
+   English-only, so whether it helps on Russian speech has to be measured on real recordings first.
+
+This fixes terms only: it does not merge fragments or remove repetitions.
+
+If an LLM rewrite is ever revisited, the Qwen results from that test (five real dictations, run
+through Ollama with a fixed seed) point to **`qwen3.5:4b`**:
+
+- It was the only model that never answered the dictated text, and it kept the meaning, the form of
+  address and the restored terms. Weak spots: it cleans long text only lightly and sometimes picks
+  the wrong word ("переформатировав" for "переформулировав").
+- `qwen3.5:9b` gave cleaner text on the two inputs it was run on, about 1.5× slower.
+- `qwen3:1.7b` either returned the text unchanged or broke its meaning, across nine prompt and
+  sampling variants.
+- The `qwen3:4b` tag in Ollama is a thinking-only model: `think: false` is ignored and the reasoning
+  lands in the output. The instruct build (`qwen3:4b-instruct`) was not tested.
+- Sampling matters as much as the prompt. Ollama's default for `qwen3.5` is `presence_penalty 1.5`,
+  which pushes the model to synonyms and even into translating short Russian sentences into
+  English. Settings that worked: `think: false`, `temperature 0.1`, `top_p 0.8`, `top_k 20`, all
+  penalties at 0, `num_ctx 4096`, and `num_predict` capped near 1.5× the input length.
 
 ---
 
@@ -296,9 +336,22 @@ as a SwiftPM dependency inside the Xcode project.
 ## Privacy
 
 - Speech audio is never sent to any server.
-- Transcriptions are only inserted into the active app.
+- Transcriptions are inserted into the active app and appended to a local history file (below).
 - Temporary audio files are deleted immediately after transcription.
-- No analytics, no logging, no crash reporting.
+- No analytics, no crash reporting.
+
+### Dictation history
+
+Every transcription is appended to `~/Library/Application Support/sheeptun/transcriptions.jsonl`,
+one JSON object per line, including those not inserted (auto-insert off, or cancelled after
+recognition). The file is never rotated or cleared. Nothing leaves the machine.
+
+```
+{"timestamp":"2026-11-03T10:15:30Z","text":"привет мир","locale":"ru-RU","languageFilter":null}
+```
+
+Read it with `jq -r '[.timestamp,.text]|@tsv' ~/Library/Application\ Support/sheeptun/transcriptions.jsonl`
+or just `grep`.
 
 
 ## Release Process
