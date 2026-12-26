@@ -5,25 +5,26 @@ import UserNotifications
 
 private let log = Logger(subsystem: "sheeptun", category: "DictationSession")
 
-/// FluidAudio exposes no way to tell a first download from loading models already on disk
-/// ("cached locally after first download" is all its documentation promises), so this state
-/// says "preparing" rather than claiming a download that may not be happening.
 enum ModelState: Equatable {
-    case preparing
+    /// Reading the model from disk; nothing is being downloaded.
+    case loading
+    case downloading(percent: Int)
     case ready
     case failed(String)
 
     var displayName: String {
         switch self {
-        case .preparing: return "Preparing model…"
+        case .loading: return "Model: Loading from disk…"
+        case .downloading(let percent): return "Model: Downloading… \(percent)%"
         case .ready: return "Model: Ready"
-        case .failed: return "Model failed"
+        case .failed: return "Model: Failed"
         }
     }
 
     var systemImage: String {
         switch self {
-        case .preparing: return "arrow.trianglehead.2.clockwise"
+        case .loading: return "arrow.trianglehead.2.clockwise"
+        case .downloading: return "arrow.down.circle"
         case .ready: return "checkmark.circle"
         case .failed: return "exclamationmark.triangle"
         }
@@ -34,7 +35,7 @@ enum ModelState: Equatable {
 final class DictationSession: ObservableObject {
     @Published private(set) var state: DictationState = .idle
     @Published private(set) var lastTranscription: String = ""
-    @Published private(set) var modelState: ModelState = .preparing
+    @Published private(set) var modelState: ModelState = .loading
     /// Survives the return to `.idle` so the menu still explains the last failure after the
     /// error state has cleared itself.
     @Published private(set) var lastFailure: String?
@@ -50,9 +51,10 @@ final class DictationSession: ObservableObject {
     private var recordingURL: URL?
     private var activeTask: Task<Void, Never>?
 
-    /// How long preparation may take before the user is told what the app is waiting for.
-    private static let slowPreparationNotice = 8
-    private var explainedSlowPreparation = false
+    /// How long loading may take before the user is told what the app is waiting for.
+    private static let slowLoadingNotice = 8
+    /// Whether the user was told to wait, and so has to be told when the wait is over.
+    private var announcedWait = false
 
     init(
         audioRecorder: AudioRecording,
@@ -80,32 +82,31 @@ final class DictationSession: ObservableObject {
     }
 
     private func warmUpEngine() async {
-        modelState = .preparing
+        modelState = .loading
         log.info("Preparing Parakeet TDT v3 for locale \(self.settings.locale.identifier)…")
 
-        // Loading models already on disk takes seconds; a first download takes minutes. Rather
-        // than announce a download on every launch, stay quiet and explain only once the wait
-        // is long enough that the user needs to know why dictation is not working yet.
-        explainedSlowPreparation = false
+        // Loading takes seconds, so stay quiet and explain only once the wait is long enough that
+        // the user needs to know why dictation is not working yet. A download is announced at once.
+        announcedWait = false
         let slowNotice = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(Self.slowPreparationNotice))
-            guard let self, case .preparing = self.modelState else { return }
-            self.sendNotification(
-                id: "model-preparing",
-                title: "sheeptun: Preparing the speech model",
-                body: "The first run downloads about 400 MB; later launches only load it from disk. Dictation works as soon as this finishes."
+            try? await Task.sleep(for: .seconds(Self.slowLoadingNotice))
+            guard let self, !Task.isCancelled, self.modelState == .loading else { return }
+            self.announceWait(
+                title: "sheeptun: Loading the speech model",
+                body: "It is already on disk, nothing is being downloaded. Dictation works as soon as this finishes."
             )
-            self.explainedSlowPreparation = true
         }
 
         let started = Date()
         do {
-            try await speechEngine.prepare(locale: settings.locale)
+            try await speechEngine.prepare(locale: settings.locale) { [weak self] stage in
+                self?.apply(stage)
+            }
             slowNotice.cancel()
             modelState = .ready
             log.info("Speech engine ready in \(Date().timeIntervalSince(started), format: .fixed(precision: 1))s")
             // Only worth a banner if the user was told to wait in the first place.
-            if explainedSlowPreparation {
+            if announcedWait {
                 sendNotification(
                     id: "model-ready",
                     title: "sheeptun: Model ready",
@@ -119,9 +120,31 @@ final class DictationSession: ObservableObject {
             sendNotification(
                 id: "model-failed",
                 title: "sheeptun: Model unavailable",
-                body: "Open the menu bar icon and choose Retry."
+                body: "\(error.localizedDescription)\nTo try again, open the menu bar icon and choose Retry."
             )
         }
+    }
+
+    private func apply(_ stage: ModelPreparationStage) {
+        switch stage {
+        case .loading:
+            modelState = .loading
+        case .downloading(percent: 0):
+            modelState = .downloading(percent: 0)
+            announceWait(
+                title: "sheeptun: Downloading the speech model",
+                body: "About 480 MB, needed once. Dictation works as soon as this finishes."
+            )
+        case .downloading(let percent):
+            // Progress is delivered asynchronously and can arrive after the download has ended.
+            guard case .downloading(let shown) = modelState, percent > shown else { return }
+            modelState = .downloading(percent: percent)
+        }
+    }
+
+    private func announceWait(title: String, body: String) {
+        sendNotification(id: "model-preparing", title: title, body: body)
+        announcedWait = true
     }
 
     private func sendNotification(id: String, title: String, body: String) {
@@ -147,17 +170,23 @@ final class DictationSession: ObservableObject {
         guard modelReady else {
             log.warning("startDictation called before model is ready")
             switch modelState {
-            case .preparing:
+            case .loading:
                 sendNotification(
                     id: "model-not-ready",
-                    title: "sheeptun: Model still preparing",
+                    title: "sheeptun: Model still loading",
                     body: "Dictation starts working as soon as the model has finished loading."
                 )
-            case .failed:
+            case .downloading(let percent):
+                sendNotification(
+                    id: "model-not-ready",
+                    title: "sheeptun: Model still downloading (\(percent)%)",
+                    body: "Dictation starts working as soon as the download has finished."
+                )
+            case .failed(let reason):
                 sendNotification(
                     id: "model-not-ready",
                     title: "sheeptun: Model unavailable",
-                    body: "Open the menu bar icon and choose Retry."
+                    body: "\(reason)\nTo try again, open the menu bar icon and choose Retry."
                 )
             case .ready:
                 break

@@ -12,11 +12,18 @@ final class MockSpeechEngine: SpeechRecognitionEngine, @unchecked Sendable {
     var transcriptionResult = "Привет мир"
     var lastLanguageFilterCode: String? = nil
     var languageFilterCodeCaptured = false
+    var prepareError: Error?
+    var prepareStages: [ModelPreparationStage] = []
 
     var isAvailable: Bool { get async { true } }
 
-    func prepare(locale: Locale) async throws {
+    func prepare(
+        locale: Locale,
+        onStage: @escaping @MainActor (ModelPreparationStage) -> Void
+    ) async throws {
         prepareCallCount += 1
+        for stage in prepareStages { onStage(stage) }
+        if let prepareError { throw prepareError }
     }
 
     func transcribe(audioURL: URL, locale: Locale, languageFilterCode: String?) async throws -> String {
@@ -81,14 +88,15 @@ func makeSession(
     recorder: MockAudioRecorder = MockAudioRecorder(),
     engine: MockSpeechEngine = MockSpeechEngine(),
     inserter: MockTextInserter = MockTextInserter(),
-    settings: AppSettings? = nil
+    settings: AppSettings? = nil,
+    skipWarmup: Bool = true
 ) -> DictationSession {
     DictationSession(
         audioRecorder: recorder,
         speechEngine: engine,
         textInserter: inserter,
         settings: settings ?? makeIsolatedSettings(),
-        skipWarmup: true
+        skipWarmup: skipWarmup
     )
 }
 
@@ -416,6 +424,9 @@ struct SpeechRecognitionErrorTests {
         let errors: [SpeechRecognitionError] = [
             .engineUnavailable,
             .modelNotInstalled,
+            .modelPreparationFailed("test"),
+            .insufficientDiskSpace(required: 1_000_000_000, available: 200_000_000),
+            .diskFilledDuringDownload(required: 1_000_000_000),
             .transcriptionFailed("test"),
             .emptyResult
         ]

@@ -23,9 +23,17 @@ struct MenuBarView: View {
         Divider()
         actionsSection
         Divider()
+        Text(versionText)
         Button("Quit sheeptun") {
             NSApplication.shared.terminate(nil)
         }
+    }
+
+    /// The git tag, e.g. `v0.3.1` or `v0.3.1-dirty`. It has its own Info.plist key because macOS
+    /// allows only numbers in `CFBundleShortVersionString`. `build.sh` fills it in; Xcode does not.
+    private var versionText: String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "GitVersion") as? String ?? ""
+        return version.isEmpty ? "Version: built in Xcode" : "Version \(version)"
     }
 
     @ViewBuilder
@@ -103,16 +111,8 @@ struct MenuBarView: View {
 
     @ViewBuilder
     private var modelSection: some View {
-        switch session.modelState {
-        case .preparing:
-            Label("Model: Preparing…", systemImage: "arrow.trianglehead.2.clockwise")
-            Text("First run downloads ~400 MB; later launches only load it")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        case .ready:
-            Label("Model: Ready", systemImage: "checkmark.circle")
-        case .failed(let message):
-            Label("Model: Failed", systemImage: "exclamationmark.triangle")
+        Label(session.modelState.displayName, systemImage: session.modelState.systemImage)
+        if case .failed(let message) = session.modelState {
             Text(message)
                 .font(.caption)
                 .foregroundStyle(.secondary)

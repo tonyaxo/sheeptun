@@ -61,6 +61,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        // The unit tests run inside this app and would otherwise load, or even download, the model.
+        guard NSClassFromString("XCTestCase") == nil else { return }
         log.info("App launched")
         permissionsManager.checkAllPermissions()
 

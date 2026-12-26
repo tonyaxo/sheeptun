@@ -38,8 +38,9 @@ All processing is local. No cloud, no accounts, no telemetry.
      enable sheeptun under Privacy & Security → Accessibility. This is what the global hotkey
      and text insertion need. The hotkey starts working within about a second of the grant —
      no menu action required.
-4. The speech model (~400 MB) downloads on first launch. The menu shows the progress and a
-   notification arrives once it is ready; dictation works after that.
+4. The speech model (~480 MB) downloads on first launch and needs about 1 GB of free disk space.
+   The menu shows the progress and a notification arrives once it is ready; dictation works after
+   that. Later launches load the model from disk.
 
 ---
 
@@ -156,6 +157,25 @@ launch agent, and it has to be built like this:
 Until auto-restart is genuinely needed, the login item is the whole story — and free disk space is
 what actually keeps the app alive.
 
+### The speech model on disk
+
+There is one copy, in the app's sandbox container:
+
+```
+~/Library/Containers/local.project.sheeptun/Data/Library/Application Support/FluidAudio/Models/parakeet-tdt-0.6b-v3/
+```
+
+`ModelInstaller` decides when it is downloaded and deleted, instead of FluidAudio's own recovery,
+which wipes the folder and starts over after any failed write or load without checking the disk:
+
+- **Before a download** the free space is checked: what is left to download plus 500 MB, because
+  Core ML writes a compiled copy on first load. If it is short, nothing is downloaded and the
+  notification and the menu say how much is needed and how much is free.
+- **If the disk fills up during a download**, the partial files are deleted and the reason is shown.
+- **If the connection drops or the app is killed**, the partial files stay and the next attempt
+  continues from them.
+- **If the model fails to load**, it is deleted and downloaded again, at most once per launch.
+
 ### Replacing the STT engine (FluidAudio / Parakeet TDT v3)
 
 The `SpeechRecognitionEngine` protocol is the only integration point:
@@ -163,8 +183,11 @@ The `SpeechRecognitionEngine` protocol is the only integration point:
 ```swift
 protocol SpeechRecognitionEngine: AnyObject, Sendable {
     var isAvailable: Bool { get async }
-    func prepare(locale: Locale) async throws
-    func transcribe(audioURL: URL, locale: Locale) async throws -> String
+    func prepare(
+        locale: Locale,
+        onStage: @escaping @MainActor (ModelPreparationStage) -> Void
+    ) async throws
+    func transcribe(audioURL: URL, locale: Locale, languageFilterCode: String?) async throws -> String
 }
 ```
 
@@ -245,9 +268,25 @@ security find-identity -v -p codesigning
 4. Extracts the entitlements from the archived bundle and re-signs with them, nested code first
 5. Verifies the signature and asserts `app-sandbox`, `device.audio-input` and
    `network.client` are still present — the build fails if any entitlement was lost
-6. Packages `SheepTun-<version>.zip`, and a `.dmg` with `--dmg`, taking the version from
-   `MARKETING_VERSION`
-7. Prints the `gh release create` command for publishing
+6. Packages `SheepTun-<version>.zip`, and a `.dmg` with `--dmg`
+7. Prints the `gh release create` command, if this is a clean build of a tagged commit
+
+### Version
+
+`release` takes the version from the latest `v*` git tag, so tag the commit **before** building:
+
+| Commit being built | File name | Version in the menu |
+|---|---|---|
+| tagged `v0.3.1` | `SheepTun-0.3.1.zip` | v0.3.1 |
+| 5 commits after the tag | `SheepTun-0.3.1-5-gabc1234.zip` | v0.3.1-5-gabc1234 |
+| with uncommitted changes | `SheepTun-0.3.1-dirty.zip` | v0.3.1-dirty |
+
+The app shows this version at the bottom of the menu, above Quit. `./build.sh build` sets it too;
+builds made in Xcode say "built in Xcode" instead, because Xcode does not read the tag.
+
+Finder's Get Info shows only the numbers (0.3.1), since macOS allows nothing else in that field,
+with the number of commits as the build number. `MARKETING_VERSION` in the Xcode project is not
+used by `release`.
 
 ### Output
 
@@ -258,14 +297,14 @@ build/
 ├── SheepTun.entitlements  # extracted from the archive, used for re-signing
 └── dist/
     ├── SheepTun.app
-    ├── SheepTun-1.0.zip
-    └── SheepTun-1.0.dmg
+    ├── SheepTun-0.3.1.zip
+    └── SheepTun-0.3.1.dmg
 ```
 
 `build/` is gitignored. A release run looks like this:
 
 ```
-==> Releasing SheepTun 1.0
+==> Releasing SheepTun 0.3.1 (in the app: 0.3.1, build 17)
 ==> Archiving (Release)
     SheepTun.xcarchive
 ==> Extracting the app from the archive
@@ -281,7 +320,7 @@ build/
     com.apple.security.network.client ✓
     spctl: SheepTun.app: rejected
 ==> Packaging
-    SheepTun-1.0.zip (19M)
+    SheepTun-0.3.1.zip (19M)
 ==> Done
 ```
 
@@ -315,8 +354,10 @@ as a SwiftPM dependency inside the Xcode project.
 ./build.sh test
 ```
 
-28 tests, 0 failures:
+44 tests, 0 failures:
 - Unit: state machines, settings, error handling, permissions
+- Model on disk: low space, a disk that fills up, a dropped download, a damaged model — against a
+  stand-in for FluidAudio, so no test downloads or loads the real model
 - Functional: full dictation pipeline with mocked audio/STT/insertion, including the
   failure paths (no audio captured, transcription failure, no speech detected)
 
@@ -370,10 +411,17 @@ documented here as the manual path, and to explain what the script does.
 - Target → Signing & Capabilities: Team is set to your free **Personal Team**
 - "Automatically manage signing" is enabled (Xcode will use **Sign to Run Locally**)
 
-### 1. Bump the version
+### 1. Tag the version
 
-- Update the version / build number in the target's General settings (or `Info.plist`)
 - Add an entry to `CHANGELOG.md` describing what's new
+- Commit everything, then tag that commit. The version is not edited in Xcode: `./build.sh release`
+  reads it from the tag.
+
+```bash
+git tag v1.2.0
+```
+
+When archiving by hand from Xcode instead, set the same version in the target's General settings.
 
 ## 2. Archive the build
 
@@ -480,10 +528,9 @@ create-dmg \
 ### 7. Publish the release
 
 - Upload the `.zip` / `.dmg` to GitHub Releases (or your website)
-- Tag the commit:
+- Push the tag created in step 1:
 
 ```bash
-git tag v1.2.0
 git push origin v1.2.0
 ```
 

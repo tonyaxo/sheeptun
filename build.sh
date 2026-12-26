@@ -12,6 +12,8 @@
 #   --dmg              Also build a .dmg (needs: brew install create-dmg)
 #   --identity <id>    codesign identity; default "-" (ad hoc)
 #
+# The version comes from the latest v* git tag, so tag the commit before a release.
+#
 # Everything is written to build/, which is gitignored.
 #
 # Note on signing: the app is re-signed with the entitlements extracted from the
@@ -47,7 +49,7 @@ die() {
 }
 
 usage() {
-    sed -n '3,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '3,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 # Runs a noisy command into build/logs/<name>.log and only surfaces it on failure.
@@ -63,10 +65,30 @@ logged() {
     fi
 }
 
-marketing_version() {
-    xcodebuild -project "$PROJECT" -scheme "$SCHEME" -configuration Release \
-        -showBuildSettings 2>/dev/null |
-        awk -F' = ' '/ MARKETING_VERSION = /{gsub(/ /,"",$2); print $2; exit}'
+# Uncommitted edits, plus new files Xcode would compile: `git describe --dirty` misses those.
+has_uncommitted_changes() {
+    [[ -n "$(git status --porcelain --untracked-files=no)" ||
+        -n "$(git status --porcelain -- sheeptun "$PROJECT")" ]]
+}
+
+# Sets, from the latest v* tag:
+#   VERSION      names the files and, as v$VERSION, is shown in the app's menu: 0.3.1 on the
+#                tag itself, 0.3.1-5-gabc1234 five commits later, with -dirty appended when
+#                there are uncommitted changes
+#   APP_VERSION  the system version field, where macOS allows only numbers: 0.3.1
+#   BUILD_NUMBER the number of commits
+read_version() {
+    local described
+    described=$(git describe --tags --match 'v[0-9]*' 2>/dev/null) ||
+        die "no version tag found — create one first, e.g.: git tag v0.1.0"
+    VERSION="${described#v}"
+    APP_VERSION="${VERSION%%-*}"
+    [[ "$APP_VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] ||
+        die "tag $described is not a version like v1.2.3"
+    if has_uncommitted_changes; then
+        VERSION="$VERSION-dirty"
+    fi
+    BUILD_NUMBER=$(git rev-list --count HEAD)
 }
 
 cmd_test() {
@@ -87,10 +109,14 @@ cmd_build() {
         release) config="Release" ;;
         *) die "unknown configuration: $config" ;;
     esac
-    step "Building ($config)"
+    # Compiling must also work in a checkout without tags, so a missing version is not an error.
+    local git_version
+    git_version=$(read_version 2>/dev/null && printf 'v%s' "$VERSION") || git_version="untagged"
+    step "Building ($config, $git_version)"
     logged "build-$config" xcodebuild build \
         -project "$PROJECT" -scheme "$SCHEME" \
-        -configuration "$config" -destination 'platform=macOS'
+        -configuration "$config" -destination 'platform=macOS' \
+        GIT_VERSION="$git_version"
     info "build succeeded"
 }
 
@@ -101,7 +127,9 @@ archive() {
         -project "$PROJECT" -scheme "$SCHEME" \
         -configuration Release -destination 'generic/platform=macOS' \
         -archivePath "$ARCHIVE_PATH" \
-        -allowProvisioningUpdates
+        -allowProvisioningUpdates \
+        MARKETING_VERSION="$APP_VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+        GIT_VERSION="v$VERSION"
     info "$(basename "$ARCHIVE_PATH")"
 }
 
@@ -163,18 +191,17 @@ verify_app() {
 }
 
 package() {
-    local version="$1"
     local app="$DIST_DIR/$APP_NAME.app"
     step "Packaging"
 
-    local zip="$DIST_DIR/$APP_NAME-$version.zip"
+    local zip="$DIST_DIR/$APP_NAME-$VERSION.zip"
     ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
     info "$(basename "$zip") ($(du -h "$zip" | cut -f1 | tr -d ' '))"
 
     if ((MAKE_DMG)); then
         command -v create-dmg >/dev/null ||
             die "create-dmg is not installed (brew install create-dmg)"
-        local dmg="$DIST_DIR/$APP_NAME-$version.dmg"
+        local dmg="$DIST_DIR/$APP_NAME-$VERSION.dmg"
         rm -f "$dmg"
         logged create-dmg create-dmg \
             --volname "$APP_NAME" \
@@ -185,10 +212,8 @@ package() {
 }
 
 cmd_release() {
-    local version
-    version=$(marketing_version)
-    [[ -n "$version" ]] || die "could not read MARKETING_VERSION from $PROJECT"
-    step "Releasing $APP_NAME $version"
+    read_version
+    step "Releasing $APP_NAME $VERSION (system version field: $APP_VERSION, build $BUILD_NUMBER)"
 
     if ((RUN_TESTS)); then
         cmd_test
@@ -199,11 +224,16 @@ cmd_release() {
     extract_app
     sign_app
     verify_app
-    package "$version"
+    package
 
     step "Done"
     info "$DIST_DIR"
-    info "Publish with: gh release create v$version $DIST_DIR/$APP_NAME-$version.zip --title v$version"
+    if [[ "$VERSION" == "$APP_VERSION" ]]; then
+        info "Publish with: git push origin v$VERSION && gh release create v$VERSION $DIST_DIR/$APP_NAME-$VERSION.zip --verify-tag --title v$VERSION"
+    else
+        info "Not a release build: it differs from tag v$APP_VERSION."
+        info "To publish, commit the changes, tag the commit and run this again."
+    fi
 }
 
 cmd_clean() {
